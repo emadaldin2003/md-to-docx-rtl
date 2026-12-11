@@ -347,3 +347,43 @@ Word يستخدم `w:szCs` للنص العربي. إذا لم يُضبط، يس�
 [![GitHub stars](https://img.shields.io/github/stars/emadaldin2003/md-to-docx-rtl?style=social)](https://github.com/emadaldin2003/md-to-docx-rtl)
 
 </div>
+
+---
+
+## التحويلات الموسعة
+
+الواجهة تدعم الآن أربعة أنواع تحويل:
+
+- Markdown → Word
+- Markdown → PDF
+- Word → Markdown
+- PDF → Markdown
+
+تشغيل PDF من سطر الأوامر يعتمد Microsoft Edge المثبت محليًا:
+
+```bash
+python md_to_docx_rtl.py "ملف.md" "ملف.pdf" --pdf
+```
+
+تحويل Word إلى Markdown:
+
+```bash
+python md_to_docx_rtl.py "ملف.docx" "ملف.md" --docx-to-md
+```
+
+تحويل PDF النصي إلى Markdown:
+
+```bash
+python md_to_docx_rtl.py "ملف.pdf" "ملف.md" --pdf-to-md
+```
+
+لتمكين تصيير Mermaid في Word أو PDF:
+
+```bash
+python md_to_docx_rtl.py "ملف.md" "ملف.docx" --mermaid
+python md_to_docx_rtl.py "ملف.md" "ملف.pdf" --pdf --mermaid
+```
+
+يتطلب تصيير Mermaid حزمة `@mermaid-js/mermaid-cli` مثبتة على الجهاز ووظيفية `mmdc` في PATH أو داخل المشروع. إذا لم تتوفر الأداة، يحافظ الأداة على كود المخطط كنص ويحذر المستخدم.
+
+لا يحتاج PDF إلى Markdown إلى اتصال بالإنترنت. يتم استخراج PDF النصي بواسطة `pypdf`; OCR ممسوحات ضوئية يتطلب تثبيت OCR مستقلًا ويمكن اكتشاف غياب النص في الصفحة.

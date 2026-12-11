@@ -16,6 +16,7 @@ import sys
 import traceback
 import shutil
 import tempfile
+from html import escape
 from pathlib import Path
 from typing import Union
 
@@ -31,6 +32,8 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 
+from mermaid_support import extract_mermaid_blocks, render_mermaid_blocks
+
 
 # ============================================================
 # الإعدادات
@@ -39,17 +42,17 @@ from docx.opc.constants import RELATIONSHIP_TYPE as RT
 DEFAULT_FONT = "Arial"
 CODE_FONT = "Consolas"
 
-BODY_SIZE = 18
-CODE_SIZE = 12
+BODY_SIZE = 14
+CODE_SIZE = 11
 
-HEADING_SIZES = {1: 28, 2: 24, 3: 21, 4: 19, 5: 18, 6: 18}
-
-AVAILABLE_WIDTH_CM = 17.0
+HEADING_SIZES = {1: 22, 2: 18, 3: 16, 4: 14, 5: 13, 6: 12}
 
 TABLE_FONT_SIZES = {
-    1: 15, 2: 14, 3: 13, 4: 13,
-    5: 12, 6: 11, 7: 10, 8: 10,
+    1: 12, 2: 11, 3: 11, 4: 10,
+    5: 10, 6: 9, 7: 9, 8: 9,
 }
+
+AVAILABLE_WIDTH_CM = 17.0
 
 # ============================================================
 # لوحة الألوان
@@ -64,10 +67,10 @@ COLORS = {
     "h6": "4A5568",
     "bold": "2B6CB0",
     "body": "1A202C",
-    "table_header_bg": "2C5282",
+    "table_header_bg": "1F4E78",
     "table_header_fg": "FFFFFF",
-    "table_stripe": "F7FAFC",
-    "table_border": "CBD5E0",
+    "table_stripe": "EFF6FC",
+    "table_border": "AFC3D4",
     "blockquote_bg": "EDF2F7",
     "blockquote_border": "4299E1",
     "code_bg": "F7FAFC",
@@ -481,10 +484,60 @@ def add_hyperlink(paragraph, url, text):
 
 
 # ============================================================
+# معالجة الصور
+# ============================================================
+
+from urllib.parse import unquote, urlparse
+from PIL import Image as PILImage
+
+
+def add_local_image(paragraph, src, base_dir, alt=""):
+    if not src:
+        add_mixed_text(paragraph, f"[صورة مفقودة: {alt}]" if alt else "[صورة مفقودة]", color=COLORS["h4"])
+        return
+
+    parsed = urlparse(src)
+    absolute_source = Path(src)
+    if absolute_source.is_absolute():
+        image_path = absolute_source
+    elif parsed.scheme in ("http", "https"):
+        add_mixed_text(paragraph, f"[رابط صورة خارجي غير محمّل: {src}]", color=COLORS["h4"])
+        return
+    else:
+        image_path = Path(unquote(parsed.path))
+        if not image_path.is_absolute():
+            image_path = base_dir / image_path
+
+    try:
+        image_path = image_path.resolve(strict=True)
+        if not image_path.is_file():
+            raise FileNotFoundError
+
+        with PILImage.open(image_path) as pil_image:
+            pil_image.verify()
+        with PILImage.open(image_path) as pil_image:
+            width_px, height_px = pil_image.size
+
+        width_cm = AVAILABLE_WIDTH_CM
+        height_cm = width_cm * (height_px / width_px)
+        if height_cm > 20.0:
+            height_cm = 20.0
+            width_cm = height_cm * (width_px / height_px)
+
+        run = paragraph.add_run()
+        run.add_picture(str(image_path), width=Cm(width_cm), height=Cm(height_cm))
+    except (FileNotFoundError, OSError, ValueError, ZeroDivisionError):
+        add_mixed_text(paragraph, f"[صورة مفقودة: {alt or image_path.name}]", color=COLORS["h4"])
+
+
+# ============================================================
 # معالجة العناصر السطرية
 # ============================================================
 
-def process_inline(element, paragraph, bold=False, italic=False, bold_color=None):
+def process_inline(element, paragraph, bold=False, italic=False, bold_color=None, base_dir=None):
+    if base_dir is None:
+        base_dir = Path.cwd()
+
     for child in element.children:
         if isinstance(child, NavigableString):
             text = str(child)
@@ -502,10 +555,10 @@ def process_inline(element, paragraph, bold=False, italic=False, bold_color=None
 
         if tag in ("strong", "b"):
             process_inline(child, paragraph, bold=True, italic=italic,
-                           bold_color=COLORS["bold"])
+                           bold_color=COLORS["bold"], base_dir=base_dir)
         elif tag in ("em", "i"):
             process_inline(child, paragraph, bold=bold, italic=True,
-                           bold_color=bold_color)
+                           bold_color=bold_color, base_dir=base_dir)
         elif tag == "code":
             run = paragraph.add_run(child.get_text())
             configure_run(run, font=CODE_FONT, size=CODE_SIZE)
@@ -525,13 +578,13 @@ def process_inline(element, paragraph, bold=False, italic=False, bold_color=None
                 add_mixed_text(paragraph, text)
         elif tag == "span":
             process_inline(child, paragraph, bold=bold, italic=italic,
-                           bold_color=bold_color)
+                           bold_color=bold_color, base_dir=base_dir)
         elif tag == "br":
             paragraph.add_run().add_break()
         elif tag in ("del", "s", "strike"):
             start = len(paragraph.runs)
             process_inline(child, paragraph, bold=bold, italic=italic,
-                           bold_color=bold_color)
+                           bold_color=bold_color, base_dir=base_dir)
             for run in paragraph.runs[start:]:
                 run.font.strike = True
         elif tag == "img":
@@ -540,21 +593,22 @@ def process_inline(element, paragraph, bold=False, italic=False, bold_color=None
                 alt = str(alt_value[0]) if alt_value else ""
             else:
                 alt = str(alt_value) if alt_value is not None else ""
-            if alt:
-                add_mixed_text(paragraph, f"[صورة: {alt}]", color=COLORS["h4"])
+            add_local_image(paragraph, child.get("src", ""), base_dir, alt=alt)
         else:
             process_inline(child, paragraph, bold=bold, italic=italic,
-                           bold_color=bold_color)
+                           bold_color=bold_color, base_dir=base_dir)
 
 
 # ============================================================
 # فقرة
 # ============================================================
 
-def add_paragraph(doc, element):
+def add_paragraph(doc, element, base_dir=None):
+    if base_dir is None:
+        base_dir = Path.cwd()
     paragraph = doc.add_paragraph()
     set_paragraph_direction(paragraph, rtl=True)
-    process_inline(element, paragraph)
+    process_inline(element, paragraph, base_dir=base_dir)
     apply_line_spacing(paragraph, line=1.5, before_pt=4, after_pt=8)
 
     for run in paragraph.runs:
@@ -574,18 +628,24 @@ def _is_toc_heading(text):
     return any(k in t for k in ["المحتويات", "الفهرس", "فهرس", "table of contents", "contents"])
 
 
-def add_heading(doc, element, level, add_toc_after=False):
+def add_heading(doc, element, level, add_toc_after=False, base_dir=None):
+    if base_dir is None:
+        base_dir = Path.cwd()
     word_level = max(1, min(level, 9))
     paragraph = doc.add_heading(level=word_level)
     set_paragraph_direction(paragraph, rtl=True)
-    process_inline(element, paragraph)
+    process_inline(element, paragraph, base_dir=base_dir)
 
     size = HEADING_SIZES.get(level, BODY_SIZE)
     color = COLORS.get(f"h{min(level, 6)}", COLORS["h4"])
 
     for run in paragraph.runs:
-        set_run_size(run, size)
-        apply_run_color(run, color)
+        set_run_size(run, 13 if level == 0 else 12)
+        if level == 0:
+            run.bold = True
+            apply_run_color(run, "1F4E78")
+        else:
+            apply_run_color(run, COLORS["body"])
 
     if level == 1:
         apply_paragraph_border(paragraph, {"bottom": ("single", 12, COLORS["h1"])})
@@ -679,7 +739,10 @@ def add_code_block(doc, element):
 # قائمة
 # ============================================================
 
-def add_list(doc, element, ordered=False, level=0):
+def add_list(doc, element, ordered=False, level=0, base_dir=None):
+    if base_dir is None:
+        base_dir = Path.cwd()
+
     items = element.find_all("li", recursive=False)
     for item in items:
         nested = []
@@ -711,7 +774,7 @@ def add_list(doc, element, ordered=False, level=0):
                 if t.strip():
                     add_mixed_text(paragraph, t)
             elif isinstance(child, Tag):
-                process_inline(child, paragraph)
+                process_inline(child, paragraph, base_dir=base_dir)
 
         for run in paragraph.runs:
             if run.font.size is None:
@@ -722,14 +785,17 @@ def add_list(doc, element, ordered=False, level=0):
 
         for n in nested:
             nt = (n.name or "").lower()
-            add_list(doc, n, ordered=(nt == "ol"), level=level + 1)
+            add_list(doc, n, ordered=(nt == "ol"), level=level + 1, base_dir=base_dir)
 
 
 # ============================================================
 # اقتباس
 # ============================================================
 
-def add_blockquote(doc, element):
+def add_blockquote(doc, element, base_dir=None):
+    if base_dir is None:
+        base_dir = Path.cwd()
+
     paragraph = doc.add_paragraph()
     set_paragraph_direction(paragraph, rtl=True)
 
@@ -741,7 +807,7 @@ def add_blockquote(doc, element):
     ind.set(qn("w:right"), "200")
     ind.set(qn("w:left"), "200")
 
-    process_inline(element, paragraph)
+    process_inline(element, paragraph, base_dir=base_dir)
     for run in paragraph.runs:
         set_run_size(run, BODY_SIZE)
         apply_run_color(run, "2D3748")
@@ -770,6 +836,12 @@ def set_repeat_header(row):
         h = OxmlElement("w:tblHeader")
         h.set(qn("w:val"), "true")
         tr_pr.append(h)
+
+
+def set_row_no_split(row):
+    tr_pr = row._tr.get_or_add_trPr()
+    if tr_pr.find(qn("w:cantSplit")) is None:
+        tr_pr.append(OxmlElement("w:cantSplit"))
 
 
 def set_table_borders(table, color_hex):
@@ -851,12 +923,20 @@ def configure_table_cell(cell, rtl=True):
         set_paragraph_direction(p, rtl=rtl)
 
 
-def fill_table_cell(cell, html_cell, font_size, color_hex, bold=False):
+def fill_table_cell(cell, html_cell, font_size, color_hex, bold=False, base_dir=None):
+    if base_dir is None:
+        base_dir = Path.cwd()
+
     paragraphs_in_cell = html_cell.find_all("p", recursive=False)
     first_para = cell.paragraphs[0]
     set_paragraph_direction(first_para, rtl=True)
 
     def apply_style(para):
+        align = (html_cell.get("align") or "").lower()
+        if align:
+            p_pr = para._p.get_or_add_pPr()
+            jc = ppr_add(p_pr, "w:jc")
+            jc.set(qn("w:val"), {"left": "left", "right": "right", "center": "center"}.get(align, "start"))
         apply_line_spacing(para, line=1.0, before_pt=0, after_pt=0)
         for run in para.runs:
             set_run_size(run, font_size)
@@ -865,19 +945,22 @@ def fill_table_cell(cell, html_cell, font_size, color_hex, bold=False):
                 run.bold = True
 
     if len(paragraphs_in_cell) > 1:
-        process_inline(paragraphs_in_cell[0], first_para)
+        process_inline(paragraphs_in_cell[0], first_para, base_dir=base_dir)
         apply_style(first_para)
         for p in paragraphs_in_cell[1:]:
             new_p = cell.add_paragraph()
             set_paragraph_direction(new_p, rtl=True)
-            process_inline(p, new_p)
+            process_inline(p, new_p, base_dir=base_dir)
             apply_style(new_p)
     else:
-        process_inline(html_cell, first_para)
+        process_inline(html_cell, first_para, base_dir=base_dir)
         apply_style(first_para)
 
 
-def add_table(doc, element):
+def add_table(doc, element, base_dir=None):
+    if base_dir is None:
+        base_dir = Path.cwd()
+
     rows = element.find_all("tr")
     if not rows:
         return None
@@ -945,7 +1028,16 @@ def add_table(doc, element):
             html_cell = html_cells[c_idx]
             is_th = (html_cell.name or "").lower() == "th"
 
-            fill_table_cell(cell, html_cell, font_size, row_fg, bold=(row_bold or is_th))
+            fill_table_cell(
+                cell,
+                html_cell,
+                font_size,
+                row_fg,
+                bold=(row_bold or is_th),
+                base_dir=base_dir,
+            )
+
+        set_row_no_split(table.rows[r_idx])
 
     if has_header and rows:
         set_repeat_header(table.rows[0])
@@ -1092,12 +1184,24 @@ def save_document_safely(document, output_path):
 # التحويل الرئيسي
 # ============================================================
 
-def convert_md_to_docx(input_file, output_file):
+from html import escape
+
+
+def add_mermaid_fallback(document, code, error=None):
+    if error:
+        p = document.add_paragraph()
+        set_paragraph_direction(p, rtl=True)
+        add_mixed_text(p, f"تعذّر تصيير مخطط Mermaid: {error}", color="C53030")
+
+    soup = BeautifulSoup(f"<pre><code>{escape(code)}</code></pre>", "html.parser")
+    add_code_block(document, soup.find("pre"))
+
+
+def convert_md_to_docx(input_file, output_file, render_mermaid=False):
     input_path = Path(input_file)
     if not input_path.exists():
         raise FileNotFoundError(f"الملف غير موجود:\n{input_path}")
 
-    # دعم الترميزات المختلفة بأمان
     try:
         md_text = input_path.read_text(encoding="utf-8")
     except UnicodeDecodeError:
@@ -1106,6 +1210,7 @@ def convert_md_to_docx(input_file, output_file):
         except UnicodeDecodeError:
             md_text = input_path.read_text(encoding="cp1256", errors="replace")
 
+    md_text, mermaid_blocks = extract_mermaid_blocks(md_text)
     md_text = preprocess_markdown(md_text)
     html = markdown_to_html(md_text)
     soup = BeautifulSoup(html, "html.parser")
@@ -1113,42 +1218,70 @@ def convert_md_to_docx(input_file, output_file):
     document = Document()
     configure_document(document)
 
-    def process_block(el):
-        if isinstance(el, NavigableString):
-            return
-        if not isinstance(el, Tag):
-            return
-        tag = (el.name or "").lower()
-        if not tag:
-            return
+    with tempfile.TemporaryDirectory(prefix="md-to-docx-output-") as mermaid_output:
+        mermaid_results = []
+        if render_mermaid and mermaid_blocks:
+            mermaid_results = render_mermaid_blocks(
+                mermaid_blocks,
+                project_dir=Path(__file__).resolve().parent,
+                output_dir=Path(mermaid_output),
+            )
 
-        if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
-            level = int(tag[1])
-            text = el.get_text().strip()
-            add_toc = (level <= 2) and _is_toc_heading(text)
-            add_heading(document, el, level, add_toc_after=add_toc)
-        elif tag == "p":
-            add_paragraph(document, el)
-        elif tag == "pre":
-            add_code_block(document, el)
-        elif tag == "table":
-            add_table(document, el)
-        elif tag == "ul":
-            add_list(document, el, ordered=False)
-        elif tag == "ol":
-            add_list(document, el, ordered=True)
-        elif tag == "blockquote":
-            add_blockquote(document, el)
-        elif tag == "hr":
-            add_horizontal_rule(document)
-        elif tag in ("div", "section", "article", "main"):
-            for child in el.children:
-                process_block(child)
+        def process_block(el):
+            if isinstance(el, NavigableString):
+                return
+            if not isinstance(el, Tag):
+                return
+            tag = (el.name or "").lower()
+            if not tag:
+                return
 
-    for el in soup.children:
-        process_block(el)
+            if tag == "div" and "mermaid-placeholder" in el.get("class", []):
+                try:
+                    index = int(el.get("data-mermaid-index", "-1"))
+                    code = mermaid_blocks[index]
+                except (ValueError, IndexError):
+                    return
 
-    return save_document_safely(document, Path(output_file))
+                if render_mermaid and index < len(mermaid_results):
+                    result = mermaid_results[index]
+                    if result.image_path:
+                        paragraph = document.add_paragraph()
+                        set_paragraph_direction(paragraph, rtl=True)
+                        add_local_image(paragraph, str(result.image_path), input_path.parent, alt="مخطط Mermaid")
+                        return
+                    add_mermaid_fallback(document, code, result.error)
+                else:
+                    add_mermaid_fallback(document, code)
+                return
+
+            if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+                level = int(tag[1])
+                text = el.get_text().strip()
+                add_toc = (level <= 2) and _is_toc_heading(text)
+                add_heading(document, el, level, add_toc_after=add_toc, base_dir=input_path.parent)
+            elif tag == "p":
+                add_paragraph(document, el, base_dir=input_path.parent)
+            elif tag == "pre":
+                add_code_block(document, el)
+            elif tag == "table":
+                add_table(document, el, base_dir=input_path.parent)
+            elif tag == "ul":
+                add_list(document, el, ordered=False, base_dir=input_path.parent)
+            elif tag == "ol":
+                add_list(document, el, ordered=True, base_dir=input_path.parent)
+            elif tag == "blockquote":
+                add_blockquote(document, el, base_dir=input_path.parent)
+            elif tag == "hr":
+                add_horizontal_rule(document)
+            elif tag in ("div", "section", "article", "main"):
+                for child in el.children:
+                    process_block(child)
+
+        for el in soup.children:
+            process_block(el)
+
+        return save_document_safely(document, Path(output_file))
 
 
 # ============================================================
@@ -1223,6 +1356,27 @@ def run_gui():
     out_btn = ttk.Button(browse_frame, text="مكان الحفظ...")
     out_btn.pack(side="right")
 
+    mermaid_var = tk.BooleanVar(value=False)
+    mermaid_check = ttk.Checkbutton(
+        main_frame,
+        text="تحويل مخططات Mermaid إلى صور",
+        variable=mermaid_var,
+    )
+    mermaid_check.pack(fill="x", pady=(0, 12))
+
+    mode_var = tk.StringVar(value="md_to_docx")
+
+    mode_frame = ttk.Frame(main_frame)
+    mode_frame.pack(fill="x", pady=(0, 12))
+    ttk.Label(mode_frame, text="نوع التحويل:", anchor="e").pack(side="right", padx=(0, 8))
+    for value, label in (
+        ("md_to_docx", "MD → Word"),
+        ("md_to_pdf", "MD → PDF"),
+        ("docx_to_md", "Word → MD"),
+        ("pdf_to_md", "PDF → MD"),
+    ):
+        ttk.Radiobutton(mode_frame, text=label, value=value, variable=mode_var).pack(side="right", padx=4)
+
     convert_btn = ttk.Button(main_frame, text="تحويل إلى Word", style="Primary.TButton")
     convert_btn.pack(fill="x", pady=(4, 16), ipady=8)
 
@@ -1239,13 +1393,38 @@ def run_gui():
     def set_status(text, color="#2C5282"):
         status_label.configure(text=text, foreground=color)
 
+    def update_mode(*_args):
+        mode = mode_var.get()
+        labels = {
+            "md_to_docx": "تحويل إلى Word",
+            "md_to_pdf": "تحويل إلى PDF",
+            "docx_to_md": "تحويل إلى Markdown",
+            "pdf_to_md": "تحويل إلى Markdown",
+        }
+        convert_btn.configure(text=labels[mode])
+        mermaid_check.configure(state=("!disabled" if mode in ("md_to_docx", "md_to_pdf") else "disabled"))
+        state["out_path"] = None
+
+    mode_var.trace_add("write", update_mode)
+
     def browse_file():
-        chosen = filedialog.askopenfilename(title="اختر ملف Markdown", filetypes=[("ملفات Markdown", "*.md"), ("ملفات نصية", "*.markdown *.txt"), ("كل الملفات", "*.*")])
+        mode = mode_var.get()
+        if mode in ("md_to_docx", "md_to_pdf"):
+            chosen = filedialog.askopenfilename(title="اختر ملف Markdown", filetypes=[("ملفات Markdown", "*.md *.markdown"), ("كل الملفات", "*.*")])
+        elif mode == "docx_to_md":
+            chosen = filedialog.askopenfilename(title="اختر ملف Word", filetypes=[("ملفات Word", "*.docx"), ("كل الملفات", "*.*")])
+        else:
+            chosen = filedialog.askopenfilename(title="اختر ملف PDF", filetypes=[("ملفات PDF", "*.pdf"), ("كل الملفات", "*.*")])
         if not chosen:
             return
         p = Path(chosen)
-        if p.suffix.lower() not in (".md", ".markdown", ".txt"):
-            if not messagebox.askyesno("تنبيه", "الملف المختار ليس ملف Markdown بامتداد .md\nهل تريد المتابعة على أي حال؟"):
+        required_suffix = ".md" if mode in ("md_to_docx", "md_to_pdf") else (".docx" if mode == "docx_to_md" else ".pdf")
+        if mode in ("md_to_docx", "md_to_pdf"):
+            if p.suffix.lower() not in (".md", ".markdown", ".txt"):
+                if not messagebox.askyesno("تنبيه", "امتداد الملف لا يبدو Markdown. هل تريد المتابعة؟"):
+                    return
+        elif p.suffix.lower() != required_suffix:
+            if not messagebox.askyesno("تنبيه", f"امتداد الملف ليس {required_suffix}. هل تريد المتابعة؟"):
                 return
         state["md_path"] = str(p)
         entry_path.delete(0, "end")
@@ -1256,10 +1435,19 @@ def run_gui():
 
     def browse_output():
         if not state["md_path"]:
-            messagebox.showwarning("تنبيه", "اختر ملف Markdown أولًا.")
+            messagebox.showwarning("تنبيه", "اختر ملف الإدخال أولًا.")
             return
-        base = Path(state["md_path"]).with_suffix(".docx")
-        chosen = filedialog.asksaveasfilename(title="اختر مكان الحفظ", defaultextension=".docx", initialfile=base.name, initialdir=str(base.parent), filetypes=[("ملفات Word", "*.docx")])
+        mode = mode_var.get()
+        suffix = ".docx" if mode == "md_to_docx" else (".pdf" if mode == "md_to_pdf" else ".md")
+        title = "ملفات Word" if suffix == ".docx" else ("ملفات PDF" if suffix == ".pdf" else "ملفات Markdown")
+        base = Path(state["md_path"]).with_suffix(suffix)
+        chosen = filedialog.asksaveasfilename(
+            title="اختر مكان الحفظ",
+            defaultextension=suffix,
+            initialfile=base.name,
+            initialdir=str(base.parent),
+            filetypes=[(title, f"*{suffix}")],
+        )
         if chosen:
             state["out_path"] = chosen
             set_status(f"سيُحفظ باسم: {Path(chosen).name}")
@@ -1278,9 +1466,19 @@ def run_gui():
         except Exception as e:
             messagebox.showerror("خطأ", f"تعذّر فتح الملف:\n{e}")
 
-    def conversion_worker(md_path, out_path, q):
+    def conversion_worker(md_path, out_path, mode, render_mermaid, q):
         try:
-            actual = convert_md_to_docx(md_path, out_path)
+            if mode == "md_to_docx":
+                actual = convert_md_to_docx(md_path, out_path, render_mermaid=render_mermaid)
+            elif mode == "md_to_pdf":
+                from pdf_support import convert_md_to_pdf
+                actual = convert_md_to_pdf(md_path, out_path, render_mermaid=render_mermaid)
+            elif mode == "docx_to_md":
+                from document_converters import docx_to_markdown
+                actual, _assets = docx_to_markdown(md_path, out_path)
+            else:
+                from document_converters import pdf_to_markdown
+                actual, _assets = pdf_to_markdown(md_path, out_path)
             q.put(("ok", str(actual)))
         except Exception as e:
             q.put(("error", str(e), traceback.format_exc()))
@@ -1294,9 +1492,13 @@ def run_gui():
         if not md_path.exists():
             messagebox.showerror("خطأ", f"الملف غير موجود:\n{md_path}")
             return
-        if md_path.suffix.lower() not in (".md", ".markdown", ".txt"):
-            if not messagebox.askyesno("تنبيه", "الملف ليس بامتداد .md\nهل تريد المتابعة؟"):
+
+        mode = mode_var.get()
+        required_suffixes = (".md", ".markdown", ".txt") if mode in ("md_to_docx", "md_to_pdf") else (".docx",) if mode == "docx_to_md" else ".pdf"
+        if md_path.suffix.lower() not in required_suffixes:
+            if not messagebox.askyesno("تنبيه", "امتداد الملف غير متطابق مع نوع التحويل. هل تريد المتابعة؟"):
                 return
+
         try:
             if md_path.stat().st_size == 0:
                 messagebox.showwarning("تنبيه", "الملف فارغ.")
@@ -1305,15 +1507,16 @@ def run_gui():
             messagebox.showerror("خطأ", f"لا يمكن قراءة الملف:\n{e}")
             return
 
-        out_path = state["out_path"] or str(md_path.with_suffix(".docx"))
+        output_suffix = ".docx" if mode == "md_to_docx" else (".pdf" if mode == "md_to_pdf" else ".md")
+        out_path = state["out_path"] or str(md_path.with_suffix(output_suffix))
         out_p = Path(out_path)
         
         if out_p.exists():
             if not messagebox.askyesno("الملف موجود", f"الملف التالي موجود بالفعل:\n{out_p.name}\n\nهل تريد استبداله؟"):
-                new_name = simpledialog.askstring("اسم بديل", "اكتب اسم ملف جديد (بدون .docx):", initialvalue=out_p.stem + " - نسخة")
+                new_name = simpledialog.askstring("اسم بديل", f"اكتب اسم ملف جديد (بدون {output_suffix}):", initialvalue=out_p.stem + " - نسخة")
                 if not new_name:
                     return
-                out_path = str(out_p.with_name(new_name + ".docx"))
+                out_path = str(out_p.with_name(new_name + output_suffix))
                 state["out_path"] = out_path
                 out_p = Path(out_path)
 
@@ -1327,7 +1530,11 @@ def run_gui():
         set_status("جاري التحويل...", color="#DD6B20")
 
         q = queue.Queue()
-        t = threading.Thread(target=conversion_worker, args=(str(md_path), out_path, q), daemon=True)
+        t = threading.Thread(
+            target=conversion_worker,
+            args=(str(md_path), out_path, mode, bool(mermaid_var.get()), q),
+            daemon=True,
+        )
         t.start()
 
         def poll():
@@ -1410,14 +1617,35 @@ def main():
                 print(f"حدث خطأ: {e}", file=sys.stderr)
         return
 
-    input_file = sys.argv[1]
-    output_file = sys.argv[2] if len(sys.argv) >= 3 else str(Path(input_file).with_suffix(".docx"))
+    option_names = {"--mermaid", "--pdf", "--docx-to-md", "--pdf-to-md"}
+    cli_args = [arg for arg in sys.argv[1:] if arg not in option_names]
+    render_mermaid = "--mermaid" in sys.argv[1:]
+    input_file = cli_args[0]
+
+    if "--pdf" in sys.argv[1:]:
+        output_file = cli_args[1] if len(cli_args) >= 2 else str(Path(input_file).with_suffix(".pdf"))
+    elif "--docx-to-md" in sys.argv[1:]:
+        output_file = cli_args[1] if len(cli_args) >= 2 else str(Path(input_file).with_suffix(".md"))
+    elif "--pdf-to-md" in sys.argv[1:]:
+        output_file = cli_args[1] if len(cli_args) >= 2 else str(Path(input_file).with_suffix(".md"))
+    else:
+        output_file = cli_args[1] if len(cli_args) >= 2 else str(Path(input_file).with_suffix(".docx"))
 
     if not is_file_writable(Path(output_file)):
         print(f"⚠️  تحذير مبكّر: الملف '{output_file}' مفتوح في برنامج آخر. سيتم إنشاء ملف باسم بديل عند الحفظ.")
 
     try:
-        actual_path = convert_md_to_docx(input_file, output_file)
+        if "--pdf" in sys.argv[1:]:
+            from pdf_support import convert_md_to_pdf
+            actual_path = convert_md_to_pdf(input_file, output_file, render_mermaid=render_mermaid)
+        elif "--docx-to-md" in sys.argv[1:]:
+            from document_converters import docx_to_markdown
+            actual_path, _assets = docx_to_markdown(input_file, output_file)
+        elif "--pdf-to-md" in sys.argv[1:]:
+            from document_converters import pdf_to_markdown
+            actual_path, _assets = pdf_to_markdown(input_file, output_file)
+        else:
+            actual_path = convert_md_to_docx(input_file, output_file, render_mermaid=render_mermaid)
         print(f"تم التحويل بنجاح.\nالملف الناتج:\n{Path(actual_path).resolve()}")
     except Exception as error:
         print(f"حدث خطأ أثناء التحويل:\n{error}")
